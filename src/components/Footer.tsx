@@ -18,6 +18,13 @@ const helpLinks = [
   { to: "/contact", label: "تواصل معنا" },
 ] as const;
 
+const policyLinks = [
+  { to: "/privacy", label: "سياسة الخصوصية" },
+  { to: "/terms", label: "شروط الاستخدام والأحكام" },
+  { to: "/refund-policy", label: "سياسة الإلغاء والاسترجاع" },
+  { to: "/faq", label: "الأسئلة الشائعة" },
+] as const;
+
 export function Footer() {
   return (
     <footer className="mt-20 border-t border-border bg-background text-foreground">
@@ -44,8 +51,8 @@ export function Footer() {
           className="mx-auto my-10 h-px w-40 bg-gradient-to-r from-transparent via-accent/50 to-transparent"
         />
 
-        {/* روابط في عمودين متمركزين */}
-        <div className="mx-auto grid max-w-3xl gap-10 sm:grid-cols-2">
+        {/* روابط في 3 أعمدة واضحة ومتمركزة (تتضمن صفحات السياسات المعتمدة للإعلانات) */}
+        <div className="mx-auto grid max-w-4xl gap-10 sm:grid-cols-3">
           <nav aria-label="روابط سريعة">
             <h3 className="mb-4 text-sm font-black tracking-wide text-accent">
               روابط سريعة
@@ -85,6 +92,21 @@ export function Footer() {
               ))}
             </ul>
           </nav>
+
+          <nav aria-label="السياسات والأنظمة">
+            <h3 className="mb-4 text-sm font-black tracking-wide text-accent">
+              السياسات والأنظمة
+            </h3>
+            <ul className="flex flex-col items-center gap-2.5 text-sm text-muted-foreground">
+              {policyLinks.map((l) => (
+                <li key={l.label}>
+                  <Link to={l.to} className="transition-colors hover:text-accent">
+                    {l.label}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </nav>
         </div>
 
         {/* تواصل */}
@@ -100,6 +122,13 @@ export function Footer() {
               <Mail className="h-4 w-4 text-accent" /> صفحة التواصل
             </Link>
             <a
+              href="mailto:info@ksa-tv.com"
+              className="inline-flex items-center gap-2 rounded-full border border-border bg-card/40 px-4 py-2 text-sm font-bold transition-colors hover:border-accent hover:text-accent"
+              dir="ltr"
+            >
+              info@ksa-tv.com
+            </a>
+            <a
               href={TELEGRAM_URL}
               target="_blank"
               rel="noopener"
@@ -111,8 +140,15 @@ export function Footer() {
         </div>
       </div>
 
-      <div className="border-t border-border py-5 text-center text-xs text-muted-foreground">
-        © {new Date().getFullYear()} ديوان البث — جميع الحقوق محفوظة
+      <div className="border-t border-border px-4 py-5 text-center text-xs text-muted-foreground">
+        <div className="mb-2 flex flex-wrap items-center justify-center gap-x-4 gap-y-1">
+          <Link to="/privacy" className="hover:text-accent transition-colors">سياسة الخصوصية</Link>
+          <span aria-hidden>·</span>
+          <Link to="/terms" className="hover:text-accent transition-colors">شروط الاستخدام</Link>
+          <span aria-hidden>·</span>
+          <Link to="/refund-policy" className="hover:text-accent transition-colors">سياسة الاسترجاع</Link>
+        </div>
+        © {new Date().getFullYear()} مؤسسة ديوان البث — المملكة العربية السعودية — جميع الحقوق محفوظة
       </div>
     </footer>
   );

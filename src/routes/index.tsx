@@ -33,17 +33,29 @@ export const Route = createFileRoute("/")({
       {
         rel: "preload",
         as: "image",
-        href: "/hero-worldcup-1366.webp",
-        imagesrcset:
-          "/hero-worldcup-768.webp 768w, /hero-worldcup-1366.webp 1366w, /hero-worldcup-1920.webp 1920w",
-        imagesizes: "100vw",
+        href: "/hero-pc.webp",
+        media: "(min-width: 768px)",
+        fetchPriority: "high",
+      },
+      {
+        rel: "preload",
+        as: "image",
+        href: "/hero-mobile.webp",
+        media: "(max-width: 767px)",
         fetchPriority: "high",
       },
       { rel: "canonical", href: "https://ksa-tv.com/" },
     ],
   }),
-  loader: ({ context: { queryClient } }) => {
-    queryClient.ensureQueryData(homeCategoriesQueryOptions());
+  loader: async ({ context: { queryClient } }) => {
+    try {
+      const homeCategories = await queryClient.ensureQueryData(
+        homeCategoriesQueryOptions(),
+      );
+      return { homeCategories };
+    } catch {
+      return { homeCategories: undefined };
+    }
   },
   component: HomePage,
 });
@@ -56,6 +68,8 @@ const GoldDivider = () => (
 );
 
 function HomePage() {
+  const { homeCategories } = Route.useLoaderData();
+
   return (
     <SiteLayout>
       {/* لمسات ذهبية شفافة جداً تُبرز #2b2b2b بدون أن تُغيّره — الصفحة الرئيسية فقط */}
@@ -80,23 +94,26 @@ function HomePage() {
             category="falcon"
             title="اشتراك فالكون برو الرسمي"
             subtitle="آلاف القنوات والأفلام بجودة 4K"
+            initialHomeData={homeCategories}
           />
           <GoldDivider />
           <CategoryProductsSection
             category="hulk"
             title="اشتراك هولك بلاير الرسمي"
             subtitle="بث رياضي شامل بجودة عالية"
+            initialHomeData={homeCategories}
           />
           <GoldDivider />
           <CategoryProductsSection
             category="smarters"
             title="اشتراك سمارترز برو"
             subtitle="أسهل تطبيق IPTV على جميع الأجهزة"
+            initialHomeData={homeCategories}
           />
         </div>
       </section>
 
-      <AnnualBundleShowcase />
+      <AnnualBundleShowcase initialHomeData={homeCategories} />
 
       <GoldDivider />
       <TrustStrip />

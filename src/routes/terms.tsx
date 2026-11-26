@@ -55,7 +55,7 @@ function TermsPage() {
             إتمام عملية الشراء أو طلب النسخة التجريبية موافقة كاملة وملزمة على
             جميع الشروط والأحكام والسياسات الموضحة أدناه.
           </p>
-          <p className="mt-2 text-xs text-muted-foreground">آخر تحديث: 2026/05/18</p>
+          <p className="mt-2 text-xs text-muted-foreground">آخر تحديث: 2026/11/26</p>
         </div>
       </section>
 
@@ -190,6 +190,31 @@ function TermsPage() {
           </div>
         </div>
 
+        {/* القانون المعمول به والتواصل */}
+        <Block icon={<ScrollText />} title="القانون المعمول به والتواصل الرسمي">
+          <p className="leading-relaxed text-muted-foreground">
+            تخضع هذه الشروط والأحكام وتُفسّر وفق الأنظمة المعمول بها في{" "}
+            <strong className="text-card-foreground">المملكة العربية السعودية</strong>.
+            لأي استفسارات أو ملاحظات رسمية يمكنك التواصل معنا عبر البريد الإلكتروني{" "}
+            <a href="mailto:info@ksa-tv.com" className="font-bold text-accent hover:underline" dir="ltr">
+              info@ksa-tv.com
+            </a>{" "}
+            أو عبر{" "}
+            <Link to="/contact" className="font-bold text-accent hover:underline">
+              صفحة التواصل
+            </Link>
+            ، كما يُنصح بمراجعة{" "}
+            <Link to="/privacy" className="font-bold text-accent hover:underline">
+              سياسة الخصوصية
+            </Link>{" "}
+            و{" "}
+            <Link to="/refund-policy" className="font-bold text-accent hover:underline">
+              سياسة الإلغاء والاسترجاع
+            </Link>
+            .
+          </p>
+        </Block>
+
         {/* تنويه هام */}
         <div
           className="rounded-3xl border border-accent/40 bg-card p-6 text-center shadow-[var(--shadow-card)] sm:p-8"
@@ -210,7 +235,7 @@ function TermsPage() {
         </div>
 
         <div className="border-t border-border pt-6 text-center text-xs text-muted-foreground">
-          © جميع الحقوق محفوظة 2026 — مؤسسة ديوان البث
+          © جميع الحقوق محفوظة {new Date().getFullYear()} — مؤسسة ديوان البث — المملكة العربية السعودية
         </div>
       </section>
     </SiteLayout>

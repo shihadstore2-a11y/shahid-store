@@ -78,7 +78,6 @@ export async function fetchAllActivationSteps(): Promise<ActivationStep[]> {
       .from("store_settings")
       .select("value")
       .eq("key", ACTIVATION_STEPS_KEY)
-      .eq("store_id", STORE_ID)
       .maybeSingle();
 
     if (error) {
@@ -126,38 +125,20 @@ export const publicActivationStepsQueryOptions = () =>
   });
 
 async function saveStepsToStore(steps: ActivationStep[]): Promise<void> {
-  const { data: existing } = await supabase
+  const { error } = await supabase
     .from("store_settings")
-    .select("id")
-    .eq("store_id", STORE_ID)
-    .eq("key", ACTIVATION_STEPS_KEY)
-    .maybeSingle();
-
-  if (existing?.id) {
-    const { error } = await supabase
-      .from("store_settings")
-      .update({
-        value: JSON.stringify(steps),
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", existing.id);
-    if (error) throw new Error(error.message);
-  } else {
-    const { error } = await supabase
-      .from("store_settings")
-      .upsert(
-        [
-          {
-            key: ACTIVATION_STEPS_KEY,
-            value: JSON.stringify(steps),
-            store_id: STORE_ID,
-            updated_at: new Date().toISOString(),
-          },
-        ],
-        { onConflict: "store_id,key" },
-      );
-    if (error) throw new Error(error.message);
-  }
+    .upsert(
+      [
+        {
+          key: ACTIVATION_STEPS_KEY,
+          value: JSON.stringify(steps),
+          description: "خطوات دليل التفعيل حسب نوع الجهاز",
+          updated_at: new Date().toISOString(),
+        },
+      ],
+      { onConflict: "key" },
+    );
+  if (error) throw new Error(error.message);
 }
 
 export async function updateStep(
@@ -236,7 +217,8 @@ export async function swapStepOrder(a: ActivationStep, b: ActivationStep): Promi
 
 // ===== Image Upload Helpers =====
 
-export const ACTIVATION_IMAGES_BUCKET = "activation-step-images";
+// استخدام حاوية الصور العامة المعتمدة والمفعّلة في Supabase Storage لتفادي خطأ Bucket not found
+export const ACTIVATION_IMAGES_BUCKET = "product-images";
 
 function getExtensionFromFile(file: File): string {
   const fromName = file.name.split(".").pop()?.toLowerCase();
@@ -255,14 +237,14 @@ export async function uploadActivationStepImage(
 
   const ext = getExtensionFromFile(file);
   const rand = Math.random().toString(36).slice(2, 8);
-  const path = `${STORE_ID}/${step.device_type}/${step.id}/${Date.now()}-${rand}.${ext}`;
+  const path = `activation-steps/${STORE_ID}/${step.device_type}/${step.id}/${Date.now()}-${rand}.${ext}`;
 
   const { error } = await supabase.storage
     .from(ACTIVATION_IMAGES_BUCKET)
     .upload(path, file, {
       cacheControl: "31536000",
       contentType: file.type,
-      upsert: false,
+      upsert: true,
     });
   if (error) throw error;
 
@@ -274,7 +256,10 @@ function extractActivationStoragePath(publicUrl: string): string | null {
   const marker = `/storage/v1/object/public/${ACTIVATION_IMAGES_BUCKET}/`;
   const idx = publicUrl.indexOf(marker);
   if (idx === -1) return null;
-  return publicUrl.slice(idx + marker.length);
+  const storagePath = publicUrl.slice(idx + marker.length);
+  // حماية إضافية: لا نحذف إلا الصور الموجودة داخل مجلد activation-steps
+  if (!storagePath.startsWith("activation-steps/")) return null;
+  return storagePath;
 }
 
 export async function deleteActivationStepImageFromStorage(url: string): Promise<void> {

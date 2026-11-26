@@ -58,7 +58,7 @@ async function handleOrderClaim(email: string, queryClient: QueryClient) {
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
-  const [loading, setLoading] = useState(typeof window !== "undefined");
+  const [loading, setLoading] = useState(false);
   const queryClient = useQueryClient();
 
   useEffect(() => {

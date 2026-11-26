@@ -1,7 +1,8 @@
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { ProductCard } from "@/components/ProductCard";
 import { homeCategoriesQueryOptions } from "@/lib/queries";
 import { getCategoryIcon } from "@/components/icons/CategoryIcons";
+import type { Product } from "@/lib/types";
 
 type Props = {
   category: string;
@@ -10,6 +11,7 @@ type Props = {
   premium?: boolean;
   /** خلفية بديلة لإيقاع بصري بين الأقسام */
   alt?: boolean;
+  initialHomeData?: Record<string, Product[]>;
 };
 
 export function CategoryProductsSection({
@@ -18,9 +20,13 @@ export function CategoryProductsSection({
   subtitle,
   premium,
   alt,
+  initialHomeData,
 }: Props) {
-  const { data } = useSuspenseQuery(homeCategoriesQueryOptions());
-  const products = data[category] ?? [];
+  const { data } = useQuery({
+    ...homeCategoriesQueryOptions(),
+    initialData: initialHomeData,
+  });
+  const products = data?.[category] ?? [];
 
   const bgClass = premium
     ? "bg-accent/5"

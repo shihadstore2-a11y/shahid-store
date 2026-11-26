@@ -105,7 +105,7 @@ function LoginPage() {
     if (error) {
       const msg = (error.message || "").toLowerCase();
       if (msg.includes("email not confirmed")) {
-        toast.error("الحساب قيد التفعيل. حاول مرة أخرى أو تواصل مع الدعم.");
+        toast.error("الحساب قيد التفعيل. قم بتأكيد بريدك الإلكتروني أولا.");
       } else if (
         msg.includes("invalid login credentials") ||
         msg.includes("invalid_credentials")

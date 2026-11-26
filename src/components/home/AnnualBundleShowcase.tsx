@@ -1,19 +1,27 @@
 import { Link } from "@tanstack/react-router";
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, CheckCircle2, Gift, ShieldCheck, Sparkles, Zap } from "lucide-react";
 import { homeCategoriesQueryOptions } from "@/lib/queries";
 import { formatSAR, formatNumber } from "@/lib/format";
 import { getProductImage, getProductOverlay } from "@/lib/productVisuals";
 import { FalconIcon, HulkIcon } from "@/components/icons/CategoryIcons";
+import type { Product } from "@/lib/types";
 
 /**
  * AnnualBundleShowcase
  * قسم احترافي مخصّص لاستعراض مجموعة "فالكون + هولك" السنوية في الصفحة الرئيسية.
  * يُبرز: الصورة، السعر، التوفير، المميزات، ومحتوى المجموعة.
  */
-export function AnnualBundleShowcase() {
-  const { data } = useSuspenseQuery(homeCategoriesQueryOptions());
-  const bundle = (data["annual-offers"] ?? [])[0];
+export function AnnualBundleShowcase({
+  initialHomeData,
+}: {
+  initialHomeData?: Record<string, Product[]>;
+} = {}) {
+  const { data } = useQuery({
+    ...homeCategoriesQueryOptions(),
+    initialData: initialHomeData,
+  });
+  const bundle = (data?.["annual-offers"] ?? [])[0];
 
   if (!bundle) {
     if (import.meta.env.DEV) {
