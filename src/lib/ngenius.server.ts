@@ -12,7 +12,13 @@
 
 import { getRequest } from "@tanstack/react-start/server";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
-import { sendOrderConfirmation, notifyStaffNewOrder } from "./moatmt.server";
+import {
+  sendOrderConfirmation,
+  notifyStaffNewOrder,
+  claimWhatsappLog,
+  updateWhatsappLogStatus,
+  releaseWhatsappLog,
+} from "./moatmt.server";
 import { STORE_ID } from "./store-config";
 
 const KNOWN_CLOUDFLARE_SECRETS = [
@@ -533,20 +539,22 @@ export async function fulfillSuccessfulOrder(orderId: string, providerName: stri
 
   // 3. إرسال إشعارات الواتساب عبر منصة مؤتمت (Moatmt) للعميل وللموظفين
   try {
-    const existingNotes = currentOrder.notes || "";
-    const alreadyNotified =
-      existingNotes.includes('"template":"confirmation"') ||
-      existingNotes.includes('"template":"paid_confirmation"');
+    const claim = await claimWhatsappLog({
+      orderId,
+      phone: currentOrder.customer_phone,
+      type: "confirmation",
+    });
 
-    if (!alreadyNotified) {
+    if (claim.claimed) {
       const items = Array.isArray(currentOrder.items) ? currentOrder.items : [];
       const firstItem = items[0] as any;
       const productName =
         firstItem?.name_ar || firstItem?.product_name || firstItem?.name || "اشتراك ديوان البث";
 
       // أ) إرسال تأكيد الطلب للعميل عبر الواتساب
+      let custRes: { ok: boolean; id?: string } = { ok: false };
       try {
-        await sendOrderConfirmation({
+        custRes = await sendOrderConfirmation({
           orderNumber: currentOrder.order_number,
           customerName: currentOrder.customer_name,
           customerPhone: currentOrder.customer_phone,
@@ -572,15 +580,16 @@ export async function fulfillSuccessfulOrder(orderId: string, providerName: stri
         console.warn("[Order Fulfillment] WhatsApp staff alert failed:", waStaffErr);
       }
 
-      // توثيق نجاح الإرسال في الملاحظات notes
-      const logTag = `\n[WHATSAPP_LOG:{"template":"confirmation","sent_at":"${new Date().toISOString()}","source":"ngenius_verify"}]`;
-      await supabaseAdmin
-        .from("orders")
-        .update({
-          notes: (existingNotes + logTag).trim(),
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", orderId);
+      if (custRes.ok) {
+        await updateWhatsappLogStatus({
+          orderId,
+          type: "confirmation",
+          status: "sent",
+          providerMsgId: custRes.id,
+        });
+      } else {
+        await releaseWhatsappLog(orderId, "confirmation");
+      }
     }
   } catch (waErr) {
     console.error("[Order Fulfillment] Moatmt WhatsApp Hook Exception:", waErr);

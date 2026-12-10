@@ -12,12 +12,168 @@ import { STORE_ID } from "./store-config";
 import { normalizePhoneNumber } from "./whatsapp-phone";
 import { buildOrderMessage, getWhatsappTemplateImage } from "./whatsapp-templates";
 
+export type WhatsappLogType =
+  | "confirmation"
+  | "credentials"
+  | "order_received"
+  | "abandoned_recovery"
+  | "abandoned_discount"
+  | "review_request"
+  | "manual";
+
 export interface MoatmtResponse {
   ok: boolean;
   id?: string;
   status?: string;
+  httpStatus?: number;
   error?: string;
   raw?: unknown;
+}
+
+/* =========================================================================
+   مصدر الحقيقة الوحيد: جدول whatsapp_logs مع قفل ذري على مستوى PostgreSQL
+   ========================================================================= */
+
+function isMissingWhatsappLogsTableError(error: any): boolean {
+  const code = String(error?.code || "");
+  const msg = String(error?.message || "").toLowerCase();
+  return (
+    code === "42P01" ||
+    code === "PGRST205" ||
+    (msg.includes("whatsapp_logs") && (msg.includes("does not exist") || msg.includes("not found")))
+  );
+}
+
+function isUniqueViolationError(error: any): boolean {
+  const code = String(error?.code || "");
+  const msg = String(error?.message || "").toLowerCase();
+  return code === "23505" || msg.includes("duplicate key") || msg.includes("unique constraint");
+}
+
+function getPhoneSuffix9(rawPhone: string): string {
+  const digits = normalizePhoneNumber(rawPhone || "").replace(/\D/g, "");
+  return digits.length >= 9 ? digits.slice(-9) : digits;
+}
+
+export async function claimWhatsappLog(params: {
+  orderId: string;
+  phone: string;
+  type: WhatsappLogType;
+}): Promise<{ claimed: true; tableMissing?: boolean } | { claimed: false; reason: "duplicate" | "db_error" }> {
+  const cleanPhone = normalizePhoneNumber(params.phone || "") || params.phone;
+  const nowIso = new Date().toISOString();
+
+  const { error } = await (supabaseAdmin as any)
+    .from("whatsapp_logs")
+    .insert({
+      store_id: STORE_ID,
+      order_id: params.orderId,
+      phone: cleanPhone,
+      type: params.type,
+      status: "pending",
+      sent_at: nowIso,
+    });
+
+  if (!error) return { claimed: true };
+  if (isUniqueViolationError(error)) return { claimed: false, reason: "duplicate" };
+
+  if (isMissingWhatsappLogsTableError(error)) {
+    console.error("[whatsapp_logs] Table does not exist yet! Run migration 20261210000000_create_whatsapp_logs.sql");
+    return { claimed: true, tableMissing: true };
+  }
+
+  console.warn(`[claimWhatsappLog] DB error for order=${params.orderId} type=${params.type}:`, error);
+  return { claimed: false, reason: "db_error" };
+}
+
+export async function updateWhatsappLogStatus(params: {
+  orderId: string;
+  type: WhatsappLogType;
+  status: "sent" | "failed" | "skipped";
+  providerMsgId?: string;
+  errorMessage?: string;
+}): Promise<void> {
+  try {
+    const { error } = await (supabaseAdmin as any)
+      .from("whatsapp_logs")
+      .update({
+        status: params.status,
+        provider_msg_id: params.providerMsgId || null,
+        error_message: params.errorMessage || null,
+        sent_at: new Date().toISOString(),
+      })
+      .eq("store_id", STORE_ID)
+      .eq("order_id", params.orderId)
+      .eq("type", params.type);
+
+    if (error && !isMissingWhatsappLogsTableError(error)) {
+      console.warn("[updateWhatsappLogStatus] DB update warning:", error);
+    }
+  } catch (e) {
+    console.warn("[updateWhatsappLogStatus] Exception:", e);
+  }
+}
+
+export async function releaseWhatsappLog(orderId: string, type: WhatsappLogType): Promise<void> {
+  try {
+    await (supabaseAdmin as any)
+      .from("whatsapp_logs")
+      .delete()
+      .eq("store_id", STORE_ID)
+      .eq("order_id", orderId)
+      .eq("type", type)
+      .eq("status", "pending");
+  } catch (e) {
+    console.warn("[releaseWhatsappLog] Exception:", e);
+  }
+}
+
+export async function hasRecentMarketingLogForPhone(
+  rawPhone: string,
+  types: WhatsappLogType[],
+  hoursBack: number,
+): Promise<boolean> {
+  const suffix9 = getPhoneSuffix9(rawPhone);
+  if (suffix9.length < 8) return false;
+
+  const sinceIso = new Date(Date.now() - hoursBack * 60 * 60 * 1000).toISOString();
+  const { data, error } = await (supabaseAdmin as any)
+    .from("whatsapp_logs")
+    .select("id")
+    .eq("store_id", STORE_ID)
+    .in("type", types)
+    .in("status", ["pending", "sent"])
+    .ilike("phone", `%${suffix9}`)
+    .gte("sent_at", sinceIso)
+    .limit(1);
+
+  if (error) return false;
+  return Array.isArray(data) && data.length > 0;
+}
+
+export async function hasOrderWhatsappLog(
+  orderId: string,
+  types: WhatsappLogType[],
+): Promise<boolean> {
+  const { data, error } = await (supabaseAdmin as any)
+    .from("whatsapp_logs")
+    .select("id")
+    .eq("store_id", STORE_ID)
+    .eq("order_id", orderId)
+    .in("type", types)
+    .limit(1);
+
+  if (error) return false;
+  return Array.isArray(data) && data.length > 0;
+}
+
+function hasLegacyMarkerInNotes(notes: string | null | undefined, markers: string[]): boolean {
+  if (!notes) return false;
+  return markers.some((m) => notes.includes(m));
+}
+
+function hasLegacyFlagInItems(items: unknown, key: string): boolean {
+  return Array.isArray(items) && items.some((it: any) => it && it[key] === true);
 }
 
 const DEFAULT_STORE_NAME = "ديوان البث";
@@ -530,41 +686,62 @@ export async function getReviewCustomImageUrl(): Promise<string | undefined> {
 }
 
 /**
- * 6. معالجة واسترجاع السلات المتروكة تلقائياً
+ * 6. معالجة واسترجاع السلات المتروكة تلقائياً بالاعتماد الحصري على جدول whatsapp_logs
+ * — لا يكتب شيئاً داخل orders.notes أو orders.items
+ * — يمنع التكرار عبر UNIQUE (order_id, type) + تهدئة 72 ساعة لنفس رقم الجوال + تخطي من أتم الدفع لاحقاً
  */
 export async function processAbandonedCartsAutomatic(options?: {
   minMinutes?: number;
   maxHours?: number;
   limit?: number;
-}): Promise<{ processed: number; sent: number; errors: number }> {
+}): Promise<{ processed: number; sent: number; skipped: number; errors: number }> {
   const minMin = options?.minMinutes ?? (await getAbandonedCartDelayMinutes());
   const maxH = options?.maxHours ?? 24;
   const maxLimit = options?.limit ?? 15;
 
   const minCutoff = new Date(Date.now() - minMin * 60 * 1000).toISOString();
   const maxCutoff = new Date(Date.now() - maxH * 60 * 60 * 1000).toISOString();
+  const paidLookbackSince = new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString();
 
-  const ONLINE_PAYMENT_METHODS = ["card", "edfapay", "ngenius", "network_international", "credit_card", "tabby"];
+  const ONLINE_PAYMENT_METHODS = [
+    "card",
+    "edfapay",
+    "ngenius",
+    "network_international",
+    "credit_card",
+    "tabby",
+    "tamara",
+    "apple_pay",
+    "mada",
+  ];
+
+  const LEGACY_ABANDONED_MARKERS = [
+    "abandoned_recovery",
+    "abandoned_discount",
+    "abandoned_auto_sent",
+    "abandoned_skipped_paid",
+    "abandoned_skipped_dedup",
+  ];
 
   try {
     const { data: candidates, error } = await supabaseAdmin
       .from("orders")
       .select("id, order_number, customer_name, customer_phone, total, items, notes, status, created_at, payment_method")
       .eq("store_id", STORE_ID)
-      .in("status", ["pending", "initiated", "payment_failed"])
+      .in("status", ["pending", "initiated", "payment_failed", "cancelled"])
       .in("payment_method", ONLINE_PAYMENT_METHODS)
-      .or("notes.is.null,notes.not.ilike.%abandoned_recovery%")
       .lte("created_at", minCutoff)
       .gte("created_at", maxCutoff)
       .order("created_at", { ascending: false })
-      .limit(maxLimit);
+      .limit(maxLimit * 2);
 
     if (error || !candidates) {
       console.warn("[processAbandonedCartsAutomatic] Query error:", error);
-      return { processed: 0, sent: 0, errors: 0 };
+      return { processed: 0, sent: 0, skipped: 0, errors: 0 };
     }
 
     let sent = 0;
+    let skipped = 0;
     let errors = 0;
 
     const discountCfg = await getAbandonedDiscountConfig();
@@ -573,35 +750,38 @@ export async function processAbandonedCartsAutomatic(options?: {
     for (const order of candidates) {
       if (sent >= maxLimit) break;
 
-      const { data: freshOrder } = await supabaseAdmin
-        .from("orders")
-        .select("id, status, notes, items, payment_method, order_number")
-        .eq("id", order.id)
-        .maybeSingle();
-
-      if (!freshOrder) continue;
-
-      if (
-        freshOrder.status === "paid" ||
-        freshOrder.status === "completed" ||
-        freshOrder.status === "fulfilled"
-      ) {
+      const cleanPhone = normalizePhoneNumber(order.customer_phone || "");
+      const phoneSuffix9 = getPhoneSuffix9(order.customer_phone || "");
+      if (!cleanPhone || phoneSuffix9.length < 8) {
+        skipped++;
         continue;
       }
 
-      // فحص استباقي لدى بوابات الدفع للتأكد هل تم سداد الطلب بالفعل لتفادي إرسال تذكير خاطئ
+      if (
+        hasLegacyMarkerInNotes(order.notes, LEGACY_ABANDONED_MARKERS) ||
+        hasLegacyFlagInItems(order.items, "abandoned_sent")
+      ) {
+        skipped++;
+        continue;
+      }
+
+      const alreadyLogged = await hasOrderWhatsappLog(order.id, [
+        "abandoned_recovery",
+        "abandoned_discount",
+      ]);
+      if (alreadyLogged) {
+        skipped++;
+        continue;
+      }
+
+      // فحص استباقي لدى بوابات الدفع للتأكد هل تم سداد الطلب بالفعل
       let wasActuallyPaid = false;
-      const orderMethod = freshOrder.payment_method || order.payment_method;
+      const orderMethod = order.payment_method;
 
       if (orderMethod === "ngenius" || orderMethod === "network_international") {
         try {
-          const freshItems = Array.isArray(freshOrder.items)
-            ? freshOrder.items
-            : Array.isArray(order.items)
-              ? order.items
-              : [];
-          let ngeniusRef = (freshItems[0] as any)?.ngenius_ref || null;
-
+          const itemsArr = Array.isArray(order.items) ? order.items : [];
+          let ngeniusRef = (itemsArr[0] as any)?.ngenius_ref || null;
           if (!ngeniusRef) {
             const { data: tx } = await supabaseAdmin
               .from("payment_transactions")
@@ -610,7 +790,6 @@ export async function processAbandonedCartsAutomatic(options?: {
               .maybeSingle();
             if (tx?.provider_order_id) ngeniusRef = tx.provider_order_id;
           }
-
           if (ngeniusRef) {
             const { fetchNGeniusOrderStatus, fulfillSuccessfulOrder } = await import("./ngenius.server");
             const check = await fetchNGeniusOrderStatus(ngeniusRef);
@@ -619,9 +798,7 @@ export async function processAbandonedCartsAutomatic(options?: {
               wasActuallyPaid = true;
             }
           }
-        } catch (gatewayCheckErr) {
-          console.warn("[processAbandonedCartsAutomatic] N-Genius check warning:", gatewayCheckErr);
-        }
+        } catch {}
       } else if (orderMethod === "edfapay" || orderMethod === "card") {
         try {
           const { fetchPaymentStatus } = await import("./edfapay.server");
@@ -631,26 +808,63 @@ export async function processAbandonedCartsAutomatic(options?: {
             await fulfillSuccessfulOrder(order.id, "edfapay");
             wasActuallyPaid = true;
           }
-        } catch (edfaErr) {
-          console.warn("[processAbandonedCartsAutomatic] EdfaPay check warning:", edfaErr);
-        }
+        } catch {}
       }
 
-      if (wasActuallyPaid) continue;
-
-      const freshNotes = freshOrder?.notes || "";
-      if (
-        freshNotes.includes("abandoned_recovery") ||
-        freshNotes.includes("abandoned_discount") ||
-        freshNotes.includes("abandoned_auto_sent") ||
-        freshNotes.includes("abandoned_in_progress")
-      ) {
+      if (wasActuallyPaid) {
+        skipped++;
         continue;
       }
 
-      // قفل لحظي لمنع المعالجة المتزامنة
-      const lockingNotes = freshNotes.trim() + `\n[WHATSAPP_LOG:abandoned_in_progress]`;
-      await supabaseAdmin.from("orders").update({ notes: lockingNotes }).eq("id", order.id);
+      let skipReason: string | null = null;
+
+      const { data: paidOrders } = await supabaseAdmin
+        .from("orders")
+        .select("id, created_at")
+        .eq("store_id", STORE_ID)
+        .in("status", ["paid", "completed", "fulfilled", "processing"])
+        .ilike("customer_phone", `%${phoneSuffix9}`)
+        .gte("created_at", paidLookbackSince)
+        .limit(10);
+
+      if (paidOrders && paidOrders.length > 0) {
+        const orderCreatedMs = new Date(order.created_at).getTime();
+        const hasPaidAfter = paidOrders.some(
+          (po) => po.id !== order.id && new Date(po.created_at).getTime() >= orderCreatedMs - 5 * 60 * 1000,
+        );
+        if (hasPaidAfter) skipReason = "abandoned_skipped_paid";
+      }
+
+      if (!skipReason) {
+        const inCooldown = await hasRecentMarketingLogForPhone(
+          cleanPhone,
+          ["abandoned_recovery", "abandoned_discount"],
+          72,
+        );
+        if (inCooldown) skipReason = "abandoned_skipped_dedup";
+      }
+
+      const claim = await claimWhatsappLog({
+        orderId: order.id,
+        phone: cleanPhone,
+        type: "abandoned_recovery",
+      });
+
+      if (!claim.claimed) {
+        skipped++;
+        continue;
+      }
+
+      if (skipReason) {
+        await updateWhatsappLogStatus({
+          orderId: order.id,
+          type: "abandoned_recovery",
+          status: "skipped",
+          errorMessage: skipReason,
+        });
+        skipped++;
+        continue;
+      }
 
       const items = Array.isArray(order.items) ? order.items : [];
       const firstItem = items[0] as any;
@@ -671,113 +885,134 @@ export async function processAbandonedCartsAutomatic(options?: {
 
       if (res.ok) {
         sent++;
-        const logObj = {
-          template: "abandoned_recovery",
-          sent_at: new Date().toISOString(),
-          sent_by: "system_auto",
-          auto: true,
-          moatmt_msg_id: res.id,
-        };
-        const logEntry = JSON.stringify(logObj);
-        const finalNotes = lockingNotes.replace(
-          "[WHATSAPP_LOG:abandoned_in_progress]",
-          `[WHATSAPP_LOG:${logEntry}]`,
-        );
-
-        const { data: latestOrder } = await supabaseAdmin
-          .from("orders")
-          .select("whatsapp_messages_sent")
-          .eq("id", order.id)
-          .maybeSingle();
-
-        const existingMessages = Array.isArray(latestOrder?.whatsapp_messages_sent)
-          ? latestOrder.whatsapp_messages_sent
-          : [];
-
-        await supabaseAdmin
-          .from("orders")
-          .update({
-            notes: finalNotes,
-            whatsapp_messages_sent: [...existingMessages, logObj],
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", order.id);
-
+        await updateWhatsappLogStatus({
+          orderId: order.id,
+          type: "abandoned_recovery",
+          status: "sent",
+          providerMsgId: res.id,
+        });
         console.log(`[Moatmt Auto] ✅ Sent abandoned reminder to order #${order.order_number}`);
       } else {
         errors++;
-        const revertedNotes = lockingNotes.replace("\n[WHATSAPP_LOG:abandoned_in_progress]", "").trim();
-        await supabaseAdmin.from("orders").update({ notes: revertedNotes }).eq("id", order.id);
+        await updateWhatsappLogStatus({
+          orderId: order.id,
+          type: "abandoned_recovery",
+          status: "failed",
+          errorMessage: res.error || "send_failed",
+        });
       }
     }
 
-    return { processed: candidates.length, sent, errors };
+    return { processed: candidates.length, sent, skipped, errors };
   } catch (err) {
     console.error("[processAbandonedCartsAutomatic] Exception:", err);
-    return { processed: 0, sent: 0, errors: 0 };
+    return { processed: 0, sent: 0, skipped: 0, errors: 0 };
   }
 }
 
 /**
- * 7. إرسال طلبات التقييم للعملاء تلقائياً بعد مرور المدة المحددة من تسليم الطلب
+ * 7. إرسال طلبات التقييم للعملاء تلقائياً بالاعتماد الحصري على جدول whatsapp_logs
+ * — مقيّد بـ created_at خلال آخر 48 ساعة + delivered_at الفعلي لمنع مخاطبة العملاء القدماء
+ * — تهدئة 30 يوماً لكل رقم جوال في whatsapp_logs
  */
 export async function processAutomaticReviewRequests(options?: {
   delayMinutes?: number;
   maxHours?: number;
   limit?: number;
-}): Promise<{ processed: number; sent: number; errors: number }> {
+}): Promise<{ processed: number; sent: number; skipped: number; errors: number }> {
   const delayMin = options?.delayMinutes ?? (await getReviewRequestDelayMinutes());
-  const maxH = options?.maxHours ?? 168; // خلال 7 أيام من التسليم
+  const maxOrderAgeHours = Math.min(options?.maxHours ?? 48, 48);
   const maxLimit = options?.limit ?? 15;
 
-  const minCutoff = new Date(Date.now() - delayMin * 60 * 1000).toISOString();
-  const maxCutoff = new Date(Date.now() - maxH * 60 * 60 * 1000).toISOString();
+  const nowMs = Date.now();
+  const minDeliveredMs = nowMs - delayMin * 60 * 1000;
+  const maxOrderCreatedIso = new Date(nowMs - maxOrderAgeHours * 60 * 60 * 1000).toISOString();
+
+  const LEGACY_REVIEW_MARKERS = [
+    "review_request",
+    "review_skipped_dedup",
+    "review_skipped_old",
+  ];
 
   try {
     const { data: candidates, error } = await supabaseAdmin
       .from("orders")
-      .select("id, order_number, customer_name, customer_phone, items, notes, status, updated_at")
+      .select("id, order_number, customer_name, customer_phone, items, notes, status, created_at, updated_at")
       .eq("store_id", STORE_ID)
       .in("status", ["completed", "fulfilled"])
-      .or("notes.is.null,notes.not.ilike.%review_request%")
-      .lte("updated_at", minCutoff)
-      .gte("updated_at", maxCutoff)
-      .order("updated_at", { ascending: false })
-      .limit(maxLimit);
+      .gte("created_at", maxOrderCreatedIso)
+      .order("created_at", { ascending: false })
+      .limit(maxLimit * 2);
 
     if (error || !candidates) {
-      return { processed: 0, sent: 0, errors: 0 };
+      return { processed: 0, sent: 0, skipped: 0, errors: 0 };
     }
 
     let sent = 0;
+    let skipped = 0;
     let errors = 0;
-    const reviewImage = await getReviewCustomImageUrl();
 
     for (const order of candidates) {
       if (sent >= maxLimit) break;
 
-      const { data: freshOrder } = await supabaseAdmin
-        .from("orders")
-        .select("notes, items")
-        .eq("id", order.id)
-        .maybeSingle();
+      const cleanPhone = normalizePhoneNumber(order.customer_phone || "");
+      const phoneSuffix9 = getPhoneSuffix9(order.customer_phone || "");
+      if (!cleanPhone || phoneSuffix9.length < 8) {
+        skipped++;
+        continue;
+      }
 
-      const freshNotes = freshOrder?.notes || "";
-      const freshItems = Array.isArray(freshOrder?.items) ? freshOrder.items : [];
+      if (
+        hasLegacyMarkerInNotes(order.notes, LEGACY_REVIEW_MARKERS) ||
+        hasLegacyFlagInItems(order.items, "review_requested")
+      ) {
+        skipped++;
+        continue;
+      }
 
-      const isAlreadySent =
-        freshNotes.includes("review_request") ||
-        freshNotes.includes("review_in_progress") ||
-        freshNotes.includes('"template":"review_request"') ||
-        freshItems.some((it: any) => it?.review_requested === true);
-
-      if (isAlreadySent) continue;
-
-      const lockingNotes = freshNotes.trim() + `\n[WHATSAPP_LOG:review_in_progress]`;
-      await supabaseAdmin.from("orders").update({ notes: lockingNotes }).eq("id", order.id);
-
-      const items = freshItems;
+      const items = Array.isArray(order.items) ? order.items : [];
       const firstItem = items[0] as any;
+      const deliveredAtStr: string | undefined = firstItem?.delivered_at;
+      const referenceTimeStr = deliveredAtStr || order.updated_at || order.created_at;
+      const referenceMs = new Date(referenceTimeStr).getTime();
+      const createdMs = new Date(order.created_at).getTime();
+
+      if (Number.isNaN(referenceMs) || referenceMs > minDeliveredMs) continue;
+      if (!deliveredAtStr && nowMs - createdMs > 24 * 60 * 60 * 1000) {
+        skipped++;
+        continue;
+      }
+
+      const alreadyLogged = await hasOrderWhatsappLog(order.id, ["review_request"]);
+      if (alreadyLogged) {
+        skipped++;
+        continue;
+      }
+
+      const inCooldown = await hasRecentMarketingLogForPhone(cleanPhone, ["review_request"], 30 * 24);
+
+      const claim = await claimWhatsappLog({
+        orderId: order.id,
+        phone: cleanPhone,
+        type: "review_request",
+      });
+
+      if (!claim.claimed) {
+        skipped++;
+        continue;
+      }
+
+      if (inCooldown) {
+        await updateWhatsappLogStatus({
+          orderId: order.id,
+          type: "review_request",
+          status: "skipped",
+          errorMessage: "phone_cooldown_30d",
+        });
+        skipped++;
+        continue;
+      }
+
       const productName = firstItem?.name_ar || firstItem?.product_name || firstItem?.name;
       const productSlug = firstItem?.product_slug || firstItem?.slug;
 
@@ -791,52 +1026,28 @@ export async function processAutomaticReviewRequests(options?: {
 
       if (res.ok) {
         sent++;
-        const logObj = {
-          template: "review_request",
-          sent_at: new Date().toISOString(),
-          sent_by: "system_auto",
-          auto: true,
-          moatmt_msg_id: res.id,
-        };
-        const logEntry = JSON.stringify(logObj);
-        const finalNotes = lockingNotes.replace(
-          "[WHATSAPP_LOG:review_in_progress]",
-          `[WHATSAPP_LOG:${logEntry}]`,
-        );
-        const updatedItems = items.map((it: any) => ({ ...it, review_requested: true }));
-
-        const { data: latestOrder } = await supabaseAdmin
-          .from("orders")
-          .select("whatsapp_messages_sent")
-          .eq("id", order.id)
-          .maybeSingle();
-
-        const existingMessages = Array.isArray(latestOrder?.whatsapp_messages_sent)
-          ? latestOrder.whatsapp_messages_sent
-          : [];
-
-        await supabaseAdmin
-          .from("orders")
-          .update({
-            notes: finalNotes,
-            items: updatedItems,
-            whatsapp_messages_sent: [...existingMessages, logObj],
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", order.id);
-
+        await updateWhatsappLogStatus({
+          orderId: order.id,
+          type: "review_request",
+          status: "sent",
+          providerMsgId: res.id,
+        });
         console.log(`[Moatmt Auto] ✅ Sent review request to order #${order.order_number}`);
       } else {
         errors++;
-        const revertedNotes = lockingNotes.replace("\n[WHATSAPP_LOG:review_in_progress]", "").trim();
-        await supabaseAdmin.from("orders").update({ notes: revertedNotes }).eq("id", order.id);
+        await updateWhatsappLogStatus({
+          orderId: order.id,
+          type: "review_request",
+          status: "failed",
+          errorMessage: res.error || "send_failed",
+        });
       }
     }
 
-    return { processed: candidates.length, sent, errors };
+    return { processed: candidates.length, sent, skipped, errors };
   } catch (err) {
     console.error("[processAutomaticReviewRequests] Exception:", err);
-    return { processed: 0, sent: 0, errors: 0 };
+    return { processed: 0, sent: 0, skipped: 0, errors: 0 };
   }
 }
 

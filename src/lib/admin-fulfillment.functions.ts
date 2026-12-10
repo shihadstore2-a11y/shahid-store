@@ -3,7 +3,12 @@ import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { STORE_ID } from "./store-config";
-import { sendSubscriptionCredentials } from "./moatmt.server";
+import {
+  sendSubscriptionCredentials,
+  claimWhatsappLog,
+  updateWhatsappLogStatus,
+  releaseWhatsappLog,
+} from "./moatmt.server";
 
 const ExtraInfoSchema = z
   .record(z.string().min(1).max(100), z.union([z.string(), z.number(), z.boolean(), z.null()]))
@@ -88,23 +93,33 @@ export const fulfillOrder = createServerFn({ method: "POST" })
         const firstItem = items[0] as any;
         const productName = firstItem?.name_ar || firstItem?.product_name || firstItem?.name || "اشتراكك";
 
-        const res = await sendSubscriptionCredentials({
-          customerName: orderRow.customer_name,
-          customerPhone: orderRow.customer_phone,
-          orderNumber: orderRow.order_number,
-          productName,
-          username: data.subscription_username,
-          password: data.subscription_password,
-          url: data.subscription_url,
+        const claim = await claimWhatsappLog({
+          orderId: data.orderId,
+          phone: orderRow.customer_phone,
+          type: "credentials",
         });
 
-        if (res.ok) {
-          const logTag = `\n[WHATSAPP_LOG:{"template":"credentials","sent_at":"${nowIso}","moatmt_msg_id":"${res.id || ""}"}]`;
-          const currentNotes = (orderRow.notes || "").trim();
-          await supabaseAdmin
-            .from("orders")
-            .update({ notes: `${currentNotes}${logTag}`.trim() })
-            .eq("id", data.orderId);
+        if (claim.claimed) {
+          const res = await sendSubscriptionCredentials({
+            customerName: orderRow.customer_name,
+            customerPhone: orderRow.customer_phone,
+            orderNumber: orderRow.order_number,
+            productName,
+            username: data.subscription_username,
+            password: data.subscription_password,
+            url: data.subscription_url,
+          });
+
+          if (res.ok) {
+            await updateWhatsappLogStatus({
+              orderId: data.orderId,
+              type: "credentials",
+              status: "sent",
+              providerMsgId: res.id,
+            });
+          } else {
+            await releaseWhatsappLog(data.orderId, "credentials");
+          }
         }
       }
     } catch (waErr) {
