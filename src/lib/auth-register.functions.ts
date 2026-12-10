@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { normalizePhoneNumber } from "./whatsapp-phone";
+import { sendWelcomeRegistrationNow } from "./moatmt.server";
 
 const RegisterInputSchema = z.object({
   full_name: z.string().trim().min(2, "الاسم قصير جداً").max(100),
@@ -133,6 +134,18 @@ export const registerCustomerAccount = createServerFn({ method: "POST" })
       );
     } catch (profErr) {
       console.warn("[registerCustomerAccount] profile upsert warning:", profErr);
+    }
+
+    // 5. إرسال رسالة الترحيب على واتساب فوراً بمجرد التسجيل (مع ضمان عدم التكرار ومنع إرسالها لمن لديه طلب)
+    try {
+      await sendWelcomeRegistrationNow({
+        userId,
+        phone,
+        email,
+        discountCode: "KSA10",
+      });
+    } catch (welcomeErr) {
+      console.warn("[registerCustomerAccount] instant welcome warning:", welcomeErr);
     }
 
     return { ok: true, userId };

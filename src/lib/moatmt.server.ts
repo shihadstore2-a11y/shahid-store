@@ -1145,11 +1145,125 @@ export async function getWelcomeDelayMinutes(): Promise<number> {
       .eq("key", "moatmt_welcome_delay_minutes")
       .maybeSingle();
 
-    if (data?.value && !isNaN(Number(data.value)) && Number(data.value) >= 1) {
+    if (data?.value !== undefined && data?.value !== null && !isNaN(Number(data.value)) && Number(data.value) >= 0) {
       return Number(data.value);
     }
   } catch {}
-  return 20; // 20 دقيقة افتراضياً بعد إنشاء الحساب
+  return 0; // إرسال فوري بمجرد التسجيل (والـ Cron يعمل كشبكة أمان احتياطية بدون تكرار)
+}
+
+/**
+ * 8.5 إرسال رسالة الترحيب فوراً لحظة إنشاء الحساب (من صفحة /register)
+ * — تتحقق أولاً من عدم وجود أي طلب سابق لهذا العميل (عبر user_id أو الجوال أو البريد)
+ * — تحجز ذرياً في whatsapp_logs لضمان عدم التكرار أبداً حتى لو عمل الـ Cron لاحقاً
+ */
+export async function sendWelcomeRegistrationNow(params: {
+  userId?: string;
+  phone: string;
+  email?: string;
+  discountCode?: string;
+}): Promise<{ ok: boolean; skipped?: boolean; reason?: string; error?: string }> {
+  const cleanPhone = normalizePhoneNumber(params.phone || "");
+  const phoneSuffix9 = getPhoneSuffix9(params.phone || "");
+  if (!cleanPhone || phoneSuffix9.length < 8) {
+    return { ok: false, skipped: true, reason: "invalid_phone" };
+  }
+
+  try {
+    // 1. فحص سريع في whatsapp_logs لمنع التكرار
+    const { data: existingLog } = await (supabaseAdmin as any)
+      .from("whatsapp_logs")
+      .select("id")
+      .eq("store_id", STORE_ID)
+      .is("order_id", null)
+      .eq("type", "welcome_registration")
+      .ilike("phone", `%${phoneSuffix9}`)
+      .limit(1);
+
+    if (Array.isArray(existingLog) && existingLog.length > 0) {
+      return { ok: true, skipped: true, reason: "already_sent" };
+    }
+
+    // 2. التحقق من عدم وجود أي طلب سابق لهذا العميل
+    let hasAnyOrder = false;
+
+    if (params.userId) {
+      const { data: byUser } = await supabaseAdmin
+        .from("orders")
+        .select("id")
+        .eq("store_id", STORE_ID)
+        .eq("user_id", params.userId)
+        .limit(1);
+      if (Array.isArray(byUser) && byUser.length > 0) hasAnyOrder = true;
+    }
+
+    if (!hasAnyOrder) {
+      const { data: byPhone } = await supabaseAdmin
+        .from("orders")
+        .select("id")
+        .eq("store_id", STORE_ID)
+        .ilike("customer_phone", `%${phoneSuffix9}`)
+        .limit(1);
+      if (Array.isArray(byPhone) && byPhone.length > 0) hasAnyOrder = true;
+    }
+
+    if (!hasAnyOrder && params.email) {
+      const { data: byEmail } = await supabaseAdmin
+        .from("orders")
+        .select("id")
+        .eq("store_id", STORE_ID)
+        .ilike("customer_email", params.email.trim())
+        .limit(1);
+      if (Array.isArray(byEmail) && byEmail.length > 0) hasAnyOrder = true;
+    }
+
+    // 3. حجز ذري في whatsapp_logs
+    const claim = await claimPhoneWhatsappLog({
+      phone: cleanPhone,
+      type: "welcome_registration",
+    });
+
+    if (!claim.claimed) {
+      return { ok: true, skipped: true, reason: "already_claimed" };
+    }
+
+    if (hasAnyOrder) {
+      await updatePhoneWhatsappLogStatus({
+        phone: cleanPhone,
+        type: "welcome_registration",
+        status: "skipped",
+        errorMessage: "has_existing_order",
+      });
+      return { ok: true, skipped: true, reason: "has_existing_order" };
+    }
+
+    const res = await sendWelcomeRegistrationMessage({
+      customerPhone: cleanPhone,
+      discountCode: params.discountCode || "KSA10",
+    });
+
+    if (res.ok) {
+      await updatePhoneWhatsappLogStatus({
+        phone: cleanPhone,
+        type: "welcome_registration",
+        status: "sent",
+        providerMsgId: res.id,
+      });
+      console.log(`[Moatmt Welcome Instant] ✅ Sent welcome message to ${cleanPhone}`);
+      return { ok: true };
+    }
+
+    await updatePhoneWhatsappLogStatus({
+      phone: cleanPhone,
+      type: "welcome_registration",
+      status: "failed",
+      errorMessage: res.error || "send_failed",
+    });
+    return { ok: false, error: res.error || "send_failed" };
+  } catch (err: any) {
+    console.error("[sendWelcomeRegistrationNow] Exception:", err);
+    return { ok: false, error: err?.message || "exception" };
+  }
 }
 
 /**
