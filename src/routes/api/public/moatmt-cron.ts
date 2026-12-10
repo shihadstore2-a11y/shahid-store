@@ -10,6 +10,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import {
   processAbandonedCartsAutomatic,
   processAutomaticReviewRequests,
+  processWelcomeRegistrationMessages,
 } from "@/lib/moatmt.server";
 
 const handleCron = async ({ request }: { request: Request }) => {
@@ -47,12 +48,18 @@ const handleCron = async ({ request }: { request: Request }) => {
       limit: 15,
     });
 
+    // 3. إرسال الرسائل الترحيبية للعملاء المسجّلين الجدد (بعد 20 دقيقة وبدون أي طلبات سابقة)
+    const welcomeResult = await processWelcomeRegistrationMessages({
+      limit: 15,
+    });
+
     return new Response(
       JSON.stringify({
         ok: true,
         timestamp: new Date().toISOString(),
         abandoned: abandonedResult,
         reviews: reviewsResult,
+        welcome: welcomeResult,
       }),
       {
         status: 200,

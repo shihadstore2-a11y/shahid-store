@@ -147,12 +147,15 @@ export default {
         }
 
         return await serverStoreStorage.run(resolvedStore, async () => {
-          const { processAbandonedCartsAutomatic, processAutomaticReviewRequests } = await import(
-            "./lib/moatmt.server"
-          );
-          const [abandonedResult, reviewResult] = await Promise.allSettled([
+          const {
+            processAbandonedCartsAutomatic,
+            processAutomaticReviewRequests,
+            processWelcomeRegistrationMessages,
+          } = await import("./lib/moatmt.server");
+          const [abandonedResult, reviewResult, welcomeResult] = await Promise.allSettled([
             processAbandonedCartsAutomatic(),
             processAutomaticReviewRequests(),
+            processWelcomeRegistrationMessages(),
           ]);
 
           return new Response(
@@ -168,6 +171,10 @@ export default {
                 reviewResult.status === "fulfilled"
                   ? reviewResult.value
                   : { error: String((reviewResult as any).reason) },
+              welcome:
+                welcomeResult.status === "fulfilled"
+                  ? welcomeResult.value
+                  : { error: String((welcomeResult as any).reason) },
             }),
             {
               status: 200,

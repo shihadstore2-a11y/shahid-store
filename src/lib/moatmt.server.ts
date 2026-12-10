@@ -19,6 +19,7 @@ export type WhatsappLogType =
   | "abandoned_recovery"
   | "abandoned_discount"
   | "review_request"
+  | "welcome_registration"
   | "manual";
 
 export interface MoatmtResponse {
@@ -165,6 +166,66 @@ export async function hasOrderWhatsappLog(
 
   if (error) return false;
   return Array.isArray(data) && data.length > 0;
+}
+
+/**
+ * حجز ذري لرسالة غير مرتبطة بطلب (مثل الرسالة الترحيبية بعد التسجيل)
+ * يعتمد على الفهرس الفريد الجزئي UNIQUE (store_id, phone, type) WHERE order_id IS NULL
+ * بحيث لا يمكن إرسال الرسالة الترحيبية لنفس الرقم أكثر من مرة واحدة أبداً.
+ */
+export async function claimPhoneWhatsappLog(params: {
+  phone: string;
+  type: WhatsappLogType;
+}): Promise<{ claimed: true; tableMissing?: boolean } | { claimed: false; reason: "duplicate" | "db_error" }> {
+  const cleanPhone = normalizePhoneNumber(params.phone || "") || params.phone;
+  const nowIso = new Date().toISOString();
+
+  const { error } = await (supabaseAdmin as any)
+    .from("whatsapp_logs")
+    .insert({
+      store_id: STORE_ID,
+      order_id: null,
+      phone: cleanPhone,
+      type: params.type,
+      status: "pending",
+      sent_at: nowIso,
+    });
+
+  if (!error) return { claimed: true };
+  if (isUniqueViolationError(error)) return { claimed: false, reason: "duplicate" };
+  if (isMissingWhatsappLogsTableError(error)) {
+    console.error("[whatsapp_logs] Table missing for phone log");
+    return { claimed: true, tableMissing: true };
+  }
+
+  console.warn(`[claimPhoneWhatsappLog] DB error for phone=${cleanPhone} type=${params.type}:`, error);
+  return { claimed: false, reason: "db_error" };
+}
+
+export async function updatePhoneWhatsappLogStatus(params: {
+  phone: string;
+  type: WhatsappLogType;
+  status: "sent" | "failed" | "skipped";
+  providerMsgId?: string;
+  errorMessage?: string;
+}): Promise<void> {
+  const cleanPhone = normalizePhoneNumber(params.phone || "") || params.phone;
+  try {
+    await (supabaseAdmin as any)
+      .from("whatsapp_logs")
+      .update({
+        status: params.status,
+        provider_msg_id: params.providerMsgId || null,
+        error_message: params.errorMessage || null,
+        sent_at: new Date().toISOString(),
+      })
+      .eq("store_id", STORE_ID)
+      .is("order_id", null)
+      .eq("phone", cleanPhone)
+      .eq("type", params.type);
+  } catch (e) {
+    console.warn("[updatePhoneWhatsappLogStatus] Exception:", e);
+  }
 }
 
 function hasLegacyMarkerInNotes(notes: string | null | undefined, markers: string[]): boolean {
@@ -1047,6 +1108,205 @@ export async function processAutomaticReviewRequests(options?: {
     return { processed: candidates.length, sent, skipped, errors };
   } catch (err) {
     console.error("[processAutomaticReviewRequests] Exception:", err);
+    return { processed: 0, sent: 0, skipped: 0, errors: 0 };
+  }
+}
+
+/**
+ * 8. إرسال رسالة ترحيبية للعميل الجديد الذي أنشأ حساباً ولم يقم بأي طلب بعد
+ */
+export async function sendWelcomeRegistrationMessage(params: {
+  customerPhone: string;
+  discountCode?: string;
+}): Promise<MoatmtResponse> {
+  const code = (params.discountCode || "KSA10").trim();
+  const lines = [
+    "أهلاً فيك بين أهل الديوان 💛",
+    "",
+    "نوّرت ديوان البث للترفيه والاشتراكات الرقمية!",
+    "ترحيبنا لك: خصم 10% على أول طلب 🎁",
+    "",
+    `اختر الاشتراك اللي تحبّه، واستخدم الكود *${code}* عند الدفع 🎟️`,
+    "",
+    "🛒 اطلب من هنا 👇",
+    DEFAULT_STORE_URL,
+    "",
+    "نتمنّى لك أوقات حلوة مع ديوان البث 📺💛",
+  ];
+
+  return sendMoatmtMessage(params.customerPhone, lines.join("\n"));
+}
+
+export async function getWelcomeDelayMinutes(): Promise<number> {
+  try {
+    const { data } = await supabaseAdmin
+      .from("store_settings")
+      .select("value")
+      .eq("key", "moatmt_welcome_delay_minutes")
+      .maybeSingle();
+
+    if (data?.value && !isNaN(Number(data.value)) && Number(data.value) >= 1) {
+      return Number(data.value);
+    }
+  } catch {}
+  return 20; // 20 دقيقة افتراضياً بعد إنشاء الحساب
+}
+
+/**
+ * 9. معالجة وإرسال الرسائل الترحيبية تلقائياً للعملاء المسجّلين حديثاً (بعد 20 دقيقة)
+ * — تقتصر على الحسابات المنشأة خلال آخر 48 ساعة (لا تخاطب العملاء القدماء أبداً)
+ * — تُستبعد أي حسابات لها أي طلب سابق (سواءً عبر user_id أو رقم الجوال أو البريد الإلكتروني)،
+ *   وبذلك لا تصل أبداً لمن أنشأ حسابه تلقائياً أثناء عمل طلب.
+ * — تُرسل مرة واحدة فقط لكل رقم جوال بفضل الفهرس الفريد في whatsapp_logs.
+ */
+export async function processWelcomeRegistrationMessages(options?: {
+  delayMinutes?: number;
+  maxHours?: number;
+  limit?: number;
+}): Promise<{ processed: number; sent: number; skipped: number; errors: number }> {
+  const delayMin = options?.delayMinutes ?? (await getWelcomeDelayMinutes());
+  const maxAgeHours = Math.min(options?.maxHours ?? 48, 48);
+  const maxLimit = options?.limit ?? 15;
+
+  const nowMs = Date.now();
+  const minCreatedCutoff = new Date(nowMs - delayMin * 60 * 1000).toISOString();
+  const maxCreatedCutoff = new Date(nowMs - maxAgeHours * 60 * 60 * 1000).toISOString();
+  const ADMIN_ROLES = new Set(["admin", "super_admin", "staff", "manager"]);
+
+  try {
+    const { data: profiles, error } = await supabaseAdmin
+      .from("profiles")
+      .select("id, user_id, full_name, phone, email, role, created_at")
+      .not("phone", "is", null)
+      .lte("created_at", minCreatedCutoff)
+      .gte("created_at", maxCreatedCutoff)
+      .order("created_at", { ascending: false })
+      .limit(maxLimit * 2);
+
+    if (error || !profiles) {
+      console.warn("[processWelcomeRegistrationMessages] Profiles query error:", error);
+      return { processed: 0, sent: 0, skipped: 0, errors: 0 };
+    }
+
+    let sent = 0;
+    let skipped = 0;
+    let errors = 0;
+
+    for (const profile of profiles) {
+      if (sent >= maxLimit) break;
+
+      if (profile.role && ADMIN_ROLES.has(String(profile.role).toLowerCase())) {
+        skipped++;
+        continue;
+      }
+
+      const cleanPhone = normalizePhoneNumber(profile.phone || "");
+      const phoneSuffix9 = getPhoneSuffix9(profile.phone || "");
+      if (!cleanPhone || phoneSuffix9.length < 8) {
+        skipped++;
+        continue;
+      }
+
+      // 1. فحص سريع في whatsapp_logs إن كانت الرسالة الترحيبية سُجِّلت مسبقاً لهذا الرقم
+      const { data: existingLog } = await (supabaseAdmin as any)
+        .from("whatsapp_logs")
+        .select("id")
+        .eq("store_id", STORE_ID)
+        .is("order_id", null)
+        .eq("type", "welcome_registration")
+        .ilike("phone", `%${phoneSuffix9}`)
+        .limit(1);
+
+      if (Array.isArray(existingLog) && existingLog.length > 0) {
+        skipped++;
+        continue;
+      }
+
+      // 2. التأكد من عدم وجود أي طلب سابق لهذا العميل (عبر user_id أو رقم الجوال أو البريد)
+      //    وهذا يستبعد تلقائياً كل من أُنشئ حسابه أثناء عمل طلب (أو سبق له الطلب كضيف)
+      let hasAnyOrder = false;
+
+      if (profile.user_id) {
+        const { data: byUser } = await supabaseAdmin
+          .from("orders")
+          .select("id")
+          .eq("store_id", STORE_ID)
+          .eq("user_id", profile.user_id)
+          .limit(1);
+        if (Array.isArray(byUser) && byUser.length > 0) hasAnyOrder = true;
+      }
+
+      if (!hasAnyOrder) {
+        const { data: byPhone } = await supabaseAdmin
+          .from("orders")
+          .select("id")
+          .eq("store_id", STORE_ID)
+          .ilike("customer_phone", `%${phoneSuffix9}`)
+          .limit(1);
+        if (Array.isArray(byPhone) && byPhone.length > 0) hasAnyOrder = true;
+      }
+
+      if (!hasAnyOrder && profile.email) {
+        const { data: byEmail } = await supabaseAdmin
+          .from("orders")
+          .select("id")
+          .eq("store_id", STORE_ID)
+          .ilike("customer_email", profile.email.trim())
+          .limit(1);
+        if (Array.isArray(byEmail) && byEmail.length > 0) hasAnyOrder = true;
+      }
+
+      // 3. حجز ذري في whatsapp_logs (UNIQUE (store_id, phone, type) WHERE order_id IS NULL)
+      const claim = await claimPhoneWhatsappLog({
+        phone: cleanPhone,
+        type: "welcome_registration",
+      });
+
+      if (!claim.claimed) {
+        skipped++;
+        continue;
+      }
+
+      if (hasAnyOrder) {
+        await updatePhoneWhatsappLogStatus({
+          phone: cleanPhone,
+          type: "welcome_registration",
+          status: "skipped",
+          errorMessage: "has_existing_order",
+        });
+        skipped++;
+        console.log(`[Moatmt Welcome] 🛡️ Skipped ${cleanPhone} (customer already has an order)`);
+        continue;
+      }
+
+      const res = await sendWelcomeRegistrationMessage({
+        customerPhone: cleanPhone,
+        discountCode: "KSA10",
+      });
+
+      if (res.ok) {
+        sent++;
+        await updatePhoneWhatsappLogStatus({
+          phone: cleanPhone,
+          type: "welcome_registration",
+          status: "sent",
+          providerMsgId: res.id,
+        });
+        console.log(`[Moatmt Welcome] ✅ Sent welcome message to ${cleanPhone}`);
+      } else {
+        errors++;
+        await updatePhoneWhatsappLogStatus({
+          phone: cleanPhone,
+          type: "welcome_registration",
+          status: "failed",
+          errorMessage: res.error || "send_failed",
+        });
+      }
+    }
+
+    return { processed: profiles.length, sent, skipped, errors };
+  } catch (err) {
+    console.error("[processWelcomeRegistrationMessages] Exception:", err);
     return { processed: 0, sent: 0, skipped: 0, errors: 0 };
   }
 }
