@@ -24,14 +24,30 @@ function AuthCallbackPage() {
   useEffect(() => {
     const rawTarget = search.return_to || search.redirect_to || "";
     const hash = window.location.hash || "";
+    const currentParams = new URLSearchParams(window.location.search);
+    const code = currentParams.get("code");
+    const tokenHash = currentParams.get("token_hash");
+    const type = currentParams.get("type");
+    const isRecovery =
+      type === "recovery" ||
+      hash.includes("type=recovery") ||
+      rawTarget.includes("/reset-password");
 
-    // 1. إذا كان الهدف متجراً فرعياً أو نطاقاً مخصصاً، ننقل الـ Hash فوراً إلى المتجر المطلوب
+    // 1. إذا كان الهدف متجراً فرعياً أو رابط reset-password، ننقل كافة معلمات الجلسة (code / token_hash / hash)
     if (rawTarget) {
       try {
         const parsedTarget = new URL(rawTarget);
-        // نضمن نقل معلمات الجلسة والتوكن كاملة في الرابط الهدف
+        if (code && !parsedTarget.searchParams.has("code")) {
+          parsedTarget.searchParams.set("code", code);
+        }
+        if (tokenHash && !parsedTarget.searchParams.has("token_hash")) {
+          parsedTarget.searchParams.set("token_hash", tokenHash);
+        }
+        if (type && !parsedTarget.searchParams.has("type")) {
+          parsedTarget.searchParams.set("type", type);
+        }
         const finalUrl = `${parsedTarget.origin}${parsedTarget.pathname}${parsedTarget.search}${hash}`;
-        setStatusMessage("جاري إعادتك لمتجرك...");
+        setStatusMessage("جاري توجيهك الآن...");
         window.location.replace(finalUrl);
         return;
       } catch (e) {
@@ -42,22 +58,28 @@ function AuthCallbackPage() {
     // 2. إذا كان الطلب على المنصة الرئيسية نفسها
     (async () => {
       try {
+        if (tokenHash && isRecovery) {
+          window.location.replace(`/reset-password?token_hash=${encodeURIComponent(tokenHash)}&type=recovery`);
+          return;
+        }
+        if (code) {
+          const { error } = await supabase.auth.exchangeCodeForSession(code);
+          if (!error) {
+            navigate({ to: isRecovery ? "/reset-password" : "/account", replace: true });
+            return;
+          }
+        }
         const { data } = await supabase.auth.getSession();
         if (data.session) {
-          if (hash.includes("type=recovery")) {
-            navigate({ to: "/reset-password", replace: true });
-          } else {
-            navigate({ to: "/account", replace: true });
-          }
+          navigate({ to: isRecovery ? "/reset-password" : "/account", replace: true });
           return;
         }
       } catch (err) {
         console.error("[AuthCallback] session error:", err);
       }
 
-      // توجيه افتراضي لصفحة إعادة التعيين أو الحساب
-      if (hash.includes("type=recovery")) {
-        navigate({ to: "/reset-password", replace: true });
+      if (isRecovery) {
+        window.location.replace(`/reset-password${window.location.search}${hash}`);
       } else {
         navigate({ to: "/account", replace: true });
       }

@@ -46,8 +46,8 @@ function ResetPasswordPage() {
     formState: { errors, isSubmitting },
   } = useForm<Vals>({ resolver: zodResolver(schema) });
 
-  // Recovery flow: Supabase puts a recovery session in the URL hash and the
-  // client SDK consumes it automatically, then fires PASSWORD_RECOVERY event.
+  // Recovery flow: يدعم جميع صيغ Supabase الثلاث:
+  // 1. PKCE: ?code=...  2. Token Hash: ?token_hash=...&type=recovery  3. Implicit Hash: #access_token=...&type=recovery
   useEffect(() => {
     let cancelled = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -59,20 +59,58 @@ function ResetPasswordPage() {
       }
     });
 
-    // Initial check: if SDK already parsed the hash before we mounted
-    supabase.auth.getSession().then(({ data }) => {
-      if (cancelled) return;
-      if (data.session) {
-        setSessionReady("ready");
-      } else {
-        // Give the SDK 2s to consume the hash before giving up
-        timeout = setTimeout(() => {
-          if (!cancelled) {
+    (async () => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const code = params.get("code");
+        const tokenHash = params.get("token_hash");
+        const type = params.get("type");
+
+        // 1. PKCE code exchange
+        if (code) {
+          const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+          if (!cancelled && !error && data.session) {
+            setSessionReady("ready");
+            return;
+          }
+        }
+
+        // 2. Email template token_hash verification
+        if (tokenHash && (type === "recovery" || !type)) {
+          const { data, error } = await supabase.auth.verifyOtp({
+            token_hash: tokenHash,
+            type: "recovery",
+          });
+          if (!cancelled && !error && data.session) {
+            setSessionReady("ready");
+            return;
+          }
+        }
+
+        // 3. Implicit hash / existing session
+        const { data } = await supabase.auth.getSession();
+        if (cancelled) return;
+        if (data.session) {
+          setSessionReady("ready");
+          return;
+        }
+
+        // مهلة 4 ثوانٍ للسماح للـ SDK بمعالجة الـ Hash إن وُجد
+        timeout = setTimeout(async () => {
+          if (cancelled) return;
+          const { data: retryData } = await supabase.auth.getSession();
+          if (cancelled) return;
+          if (retryData.session) {
+            setSessionReady("ready");
+          } else {
             setSessionReady((s) => (s === "checking" ? "missing" : s));
           }
-        }, 2000);
+        }, 4000);
+      } catch (err) {
+        console.error("[ResetPassword] recovery verification error:", err);
+        if (!cancelled) setSessionReady("missing");
       }
-    });
+    })();
 
     return () => {
       cancelled = true;

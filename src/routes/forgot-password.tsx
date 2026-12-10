@@ -41,13 +41,9 @@ function ForgotPasswordPage() {
 
   const onSubmit = async (v: Vals) => {
     const email = v.email.trim().toLowerCase();
-    const currentOrigin = typeof window !== "undefined" ? window.location.origin : "";
-    const centralRelay = "https://ksa-tv.com/auth/callback";
-
-    // إذا كان الطلب من نطاق مختلف عن المنصة الرئيسية، يمر عبر بوابة المصادقة المركزية لنقله لمتجره فوراً
-    const redirectUrl = (currentOrigin && !currentOrigin.includes("https://ksa-tv.com/"))
-      ? `${centralRelay}?return_to=${encodeURIComponent(`${currentOrigin}/reset-password`)}`
-      : `${centralRelay}`;
+    const currentOrigin =
+      typeof window !== "undefined" ? window.location.origin : "https://ksa-tv.com";
+    const redirectUrl = `${currentOrigin}/reset-password`;
 
     const { error } = await supabase.auth.resetPasswordForEmail(email, {
       redirectTo: redirectUrl,
@@ -65,9 +61,6 @@ function ForgotPasswordPage() {
 
     setSent(true);
     toast.success("تم إرسال رابط الاستعادة لبريدك ✉️");
-    setTimeout(() => {
-      navigate({ to: "/login", search: { redirect: "/account", force: false } });
-    }, 3000);
   };
 
   return (
@@ -98,10 +91,7 @@ function ForgotPasswordPage() {
               . اضغط الرابط داخل الرسالة لإعادة تعيين كلمة المرور.
             </p>
             <p className="mt-3 text-[11px] text-muted-foreground/80">
-              لم تجد الرسالة؟ تحقَّق من مجلد <bdi>«Spam»</bdi>.
-            </p>
-            <p className="mt-4 text-xs text-muted-foreground">
-              ستعود لصفحة الدخول خلال 3 ثوانٍ...
+              لم تجد الرسالة؟ تحقَّق من مجلد <bdi>«Spam»</bdi> أو <bdi>«الرسائل غير المرغوب فيها»</bdi>.
             </p>
           </div>
         ) : (

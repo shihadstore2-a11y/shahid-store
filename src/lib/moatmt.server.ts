@@ -1226,12 +1226,13 @@ export async function processWelcomeRegistrationMessages(options?: {
       //    وهذا يستبعد تلقائياً كل من أُنشئ حسابه أثناء عمل طلب (أو سبق له الطلب كضيف)
       let hasAnyOrder = false;
 
-      if (profile.user_id) {
+      const profileUserId = profile.user_id || profile.id;
+      if (profileUserId) {
         const { data: byUser } = await supabaseAdmin
           .from("orders")
           .select("id")
           .eq("store_id", STORE_ID)
-          .eq("user_id", profile.user_id)
+          .eq("user_id", profileUserId)
           .limit(1);
         if (Array.isArray(byUser) && byUser.length > 0) hasAnyOrder = true;
       }

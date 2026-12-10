@@ -1,16 +1,18 @@
 import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router";
+import { useServerFn } from "@tanstack/react-start";
 import React, { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { zodValidator, fallback } from "@tanstack/zod-adapter";
-import { UserPlus, Eye, EyeOff } from "lucide-react";
+import { UserPlus, Eye, EyeOff, AlertCircle } from "lucide-react";
 import { SiteLayout } from "@/components/SiteLayout";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { PhoneInputIntl } from "@/components/forms/PhoneInputIntl";
 import { E164_REGEX, toE164 } from "@/lib/phone-intl";
+import { registerCustomerAccount } from "@/lib/auth-register.functions";
 
 import { useAuth } from "@/hooks/useAuth";
 
@@ -66,6 +68,8 @@ function RegisterPage() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [phoneInitial, setPhoneInitial] = useState("");
   const [phoneValid, setPhoneValid] = useState(false);
+  const [existingAccountError, setExistingAccountError] = useState<string | null>(null);
+  const registerFn = useServerFn(registerCustomerAccount);
   const {
     register,
     handleSubmit,
@@ -100,82 +104,49 @@ function RegisterPage() {
   }, []);
 
   const onSubmit = async (v: Vals) => {
+    setExistingAccountError(null);
     if (!E164_REGEX.test(v.phone)) {
       toast.error("صيغة الجوّال غير صحيحة");
       return;
     }
-    const { data: signUpData, error: signUpErr } = await supabase.auth.signUp({
-      email: v.email.trim(),
-      password: v.password,
-      options: {
-        emailRedirectTo: window.location.origin + "/account",
-        data: { full_name: v.full_name.trim(), phone: v.phone.trim() },
-      },
-    });
 
-    if (signUpErr) {
-      const msg = (signUpErr.message || "").toLowerCase();
-      const code = (signUpErr as { code?: string }).code || "";
-
-      if (
-        msg.includes("weak_password") ||
-        msg.includes("pwned") ||
-        msg.includes("compromised") ||
-        code === "weak_password"
-      ) {
-        toast.error("كلمة المرور ضعيفة. اختر كلمة أقوى (8+ أحرف، أرقام ورموز).");
-      } else if (
-        msg.includes("already") ||
-        msg.includes("registered") ||
-        code === "user_already_exists"
-      ) {
-        toast.error("هذا البريد مسجَّل مسبقاً. جاري تحويلك لتسجيل الدخول...");
-        setTimeout(() => navigate({ to: "/login" }), 1500);
-      } else if (
-        msg.includes("rate") ||
-        msg.includes("too many") ||
-        code === "over_request_rate_limit"
-      ) {
-        toast.error("محاولات كثيرة. انتظر دقيقة وحاول مرّة أخرى.");
-      } else if (msg.includes("invalid") && msg.includes("email")) {
-        toast.error("البريد الإلكتروني غير صحيح.");
-      } else {
-        toast.error(signUpErr.message || "تعذّر إنشاء الحساب. حاول مرّة أخرى.");
-      }
-      return;
-    }
-
-    // تسجيل الدخول المباشر فوراً لإنشاء الجلسة في المتصفح
     try {
-      const { data: signInData } = await supabase.auth.signInWithPassword({
-        email: v.email.trim(),
+      const res = await registerFn({
+        data: {
+          full_name: v.full_name.trim(),
+          email: v.email.trim(),
+          phone: v.phone.trim(),
+          password: v.password,
+        },
+      });
+
+      if (!res.ok) {
+        if (res.code === "EMAIL_EXISTS" || res.code === "PHONE_EXISTS") {
+          setExistingAccountError(res.message);
+        }
+        toast.error(res.message);
+        return;
+      }
+
+      // الحساب تم تفعيله مباشرة على الخادم — تسجيل الدخول التلقائي الفوري
+      const { data: signInData, error: signInErr } = await supabase.auth.signInWithPassword({
+        email: v.email.trim().toLowerCase(),
         password: v.password,
       });
 
-      const userId = signInData?.session?.user?.id || signUpData?.user?.id;
-      if (userId) {
-        await supabase.from("profiles").upsert(
-          {
-            user_id: userId,
-            full_name: v.full_name.trim(),
-            phone: v.phone.trim(),
-            email: v.email.trim(),
-          },
-          { onConflict: "user_id" },
-        );
-      }
-
-      if (signInData?.session) {
-        toast.success("تم إنشاء الحساب وتسجيل الدخول بنجاح 🎉");
-        navigate({ to: "/account", replace: true });
+      if (signInErr || !signInData?.session) {
+        console.warn("[Register] auto-login error:", signInErr);
+        toast.success("تم إنشاء حسابك بنجاح، يمكنك تسجيل الدخول الآن.");
+        navigate({ to: "/login", search: { redirect: "/account", force: false }, replace: true });
         return;
       }
-    } catch (e) {
-      console.warn("[Register] auto-login fallback:", e);
-    }
 
-    toast.success("تم إنشاء حسابك بنجاح");
-    navigate({ to: "/account", replace: true });
+      toast.success("تم إنشاء الحساب وتسجيل الدخول بنجاح 🎉");
+      navigate({ to: "/account", replace: true });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "تعذّر إنشاء الحساب حالياً. حاول مرّة أخرى.";
+      toast.error(msg);
+    }
   };
 
 
@@ -199,6 +170,31 @@ function RegisterPage() {
           onSubmit={handleSubmit(onSubmit)}
           className="mt-6 space-y-4 rounded-2xl border border-border bg-card p-6 shadow-[var(--shadow-card)]"
         >
+          {existingAccountError && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm">
+              <div className="flex items-start gap-2.5 text-amber-200">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                <div className="space-y-2.5">
+                  <p className="font-bold leading-relaxed text-foreground">{existingAccountError}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Link
+                      to="/login"
+                      search={{ redirect: "/account", force: false }}
+                      className="inline-flex items-center justify-center rounded-lg bg-primary px-3 py-1.5 text-xs font-black text-primary-foreground hover:bg-primary/90"
+                    >
+                      تسجيل الدخول
+                    </Link>
+                    <Link
+                      to="/forgot-password"
+                      className="inline-flex items-center justify-center rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-bold text-foreground hover:bg-accent"
+                    >
+                      استعادة كلمة المرور
+                    </Link>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
           <Field label="الاسم الكامل" error={errors.full_name?.message}>
             <input {...register("full_name")} className="inputx" autoComplete="name" />
           </Field>
